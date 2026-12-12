@@ -1,0 +1,30 @@
+# JavaScript
+node_modules/
+.next/
+out/
+.expo/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local environment files
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Editor and OS
+.vscode/
+.idea/
+.DS_Store
+
+# Logs
+*.log
