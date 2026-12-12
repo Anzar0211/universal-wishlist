@@ -9,6 +9,7 @@ app = FastAPI(
     version="0.1.0",
 )
 
+
 @app.get("/health", tags=["health"])
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -20,10 +21,7 @@ def readiness() -> dict[str, str]:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
             vector_version = connection.execute(
-                text(
-                    "SELECT extversion FROM pg_extension "
-                    "WHERE extname = 'vector'"
-                )
+                text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
             ).scalar_one_or_none()
     except SQLAlchemyError:
         raise HTTPException(
