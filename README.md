@@ -8,5 +8,7 @@ Save and organize products from multiple shopping platforms.
 - [Initial API contracts](docs/api-contracts.md)
 - [Initial database ERD](docs/database-erd.md)
 
-These documents describe the planned MVP. Business endpoints and tables will be
-implemented incrementally; the current backend provides health and readiness checks.
+These documents describe the planned MVP. The backend now includes authentication,
+profile APIs, and health/readiness checks; other features will be implemented incrementally.
+See the [backend setup and authentication guide](services/api/README.md) for local
+migrations, client headers, security behavior, and PostgreSQL integration tests.

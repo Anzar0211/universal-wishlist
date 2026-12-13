@@ -1,7 +1,12 @@
 # Initial database ERD
 
-Status: proposed schema, not yet migrated. The database currently has the `vector`
-extension and Alembic version tracking; the business tables below are future work.
+Status: target MVP schema. The vector extension, users, and refresh sessions have
+implemented migrations; the remaining tables below are future work. Authentication
+integration tests exercise migration upgrade/downgrade and database constraints.
+The auth extension implements users.email_verified_at, email_verification_tokens,
+and a verification-only email_outbox in forward migration fee2381c2362. Existing
+accounts remain unverified and refresh-session schema is unchanged. Invitation binding
+and the future shared invitation target remain planned; the ERD shows that full target.
 Related: [architecture](architecture.md), [API contracts](api-contracts.md).
 
 ## Relationships
@@ -9,6 +14,8 @@ Related: [architecture](architecture.md), [API contracts](api-contracts.md).
 ```mermaid
 erDiagram
     USERS ||--o{ REFRESH_SESSIONS : authenticates
+    USERS ||--o{ EMAIL_VERIFICATION_TOKENS : verifies_email
+    EMAIL_VERIFICATION_TOKENS ||--o| EMAIL_OUTBOX : queues_verification
     USERS o|--o{ PRODUCTS : submits_privately
     USERS ||--o{ SAVED_ITEMS : saves
     USERS ||--o{ COLLECTIONS : owns
@@ -37,6 +44,7 @@ erDiagram
     USERS {
         uuid id PK
         text email UK
+        timestamptz email_verified_at
         text password_hash
         text display_name
         text platform_role
@@ -55,6 +63,16 @@ erDiagram
         timestamptz consumed_at
         uuid replaced_by_id FK
         text revocation_reason
+        timestamptz created_at
+    }
+    EMAIL_VERIFICATION_TOKENS {
+        uuid id PK
+        uuid user_id FK
+        text email_snapshot
+        text token_hash UK
+        timestamptz expires_at
+        timestamptz consumed_at
+        timestamptz revoked_at
         timestamptz created_at
     }
     PRODUCTS {
@@ -158,7 +176,7 @@ erDiagram
         uuid id PK
         uuid event_id FK
         text token_hash UK
-        text delivery_method
+        text invitation_type
         text recipient_email
         uuid idempotency_key
         text request_hash
@@ -191,7 +209,9 @@ erDiagram
     }
     EMAIL_OUTBOX {
         uuid id PK
+        text message_type
         uuid invitation_id FK, UK
+        uuid verification_token_id FK, UK
         text encrypted_payload
         text status
         integer attempt_count
@@ -200,6 +220,8 @@ erDiagram
         uuid claim_token
         timestamptz lease_expires_at
         timestamptz sent_at
+        date send_window_date
+        integer send_window_attempts
         text last_error_code
         timestamptz created_at
         timestamptz updated_at
@@ -217,6 +239,50 @@ erDiagram
 ```
 
 ## Types, constraints, and indexes
+
+### Verified-email additions (implemented for auth)
+
+- Add nullable users.email_verified_at with no default verification of existing rows.
+  Keep the unique normalized account email; verification is proof of that current
+  address, not an independent client-writable boolean. Existing profile PATCH cannot
+  edit email or verified state. Use identical trim/lowercase validation for account
+  emails, recipient_email, and email_snapshot; do not apply provider alias rules.
+- email_verification_tokens has UUID PK, user FK with ON DELETE CASCADE, normalized
+  immutable email_snapshot, unique SHA-256 token digest, and UTC lifecycle timestamps.
+  Check email_snapshot = lower(btrim(email_snapshot)), length 1–254, and digest format
+  of 64 lowercase hexadecimal characters; generated plaintext has at least 256 bits entropy.
+  Check expires_at > created_at and forbid simultaneous consumed_at/revoked_at.
+  Initial lifetime is 60 minutes. Index user_id, expiry, and one outstanding token per
+  user via a partial unique index WHERE consumed_at IS NULL AND revoked_at IS NULL.
+  Do not put now() in the partial predicate: issuance revokes expired outstanding rows
+  before inserting the next one, under the same user lock.
+  A migration trigger rejects changes to token user/email/digest/creation/expiry identity;
+  only consumption and revocation timestamps may be updated through its lifecycle.
+- Digest lookup before locking may only identify the user. Confirmation locks that
+  user FOR NO KEY UPDATE, then verification row, refreshes ORM state, and checks
+  actual current email, expiry using a fresh clock, unused/unrevoked state, and digest.
+  Atomically consume the token and set email_verified_at. Exactly one concurrent
+  confirmer succeeds; replay cannot change verified state or create a session/member.
+- Issuance/resend takes provider quota advisory lock if required, then user lock, then
+  token rows in ID order; revoke old outstanding tokens and insert replacement/outbox
+  together. Queue/config/quota failure must preserve any still-valid predecessor.
+  An unchanged public 202 response hides unknown/already-verified/rate-suppressed
+  account branches. New registration may persist an unverified user without a token
+  when sending is globally unavailable, with the same public response; later resend
+  starts issuance. Do not overwrite existing account credentials on duplicate signup.
+- Verification token issuance and confirmation never consume event invitations.
+  Register with invitation_token does only non-locking/non-consuming token/type/email
+  validation and cannot reserve capacity or guarantee the invitation remains usable.
+  Acceptance later revalidates everything under its own locks. This avoids acquiring
+  user locks after invitation/event locks during registration.
+- Future email change is not an MVP endpoint. It must lock user, reset email_verified_at,
+  revoke every outstanding verification token, suppress old verification mail, and revoke
+  refresh families with a future email_change reason. Already consumed/revoked records
+  cannot be revived if the address is later changed back. Token email_snapshot must
+  always match the locked current email; app/service validation covers this cross-table
+  invariant rather than a CHECK that reads users. Refresh rotation/transport is unchanged.
+
+### Existing wishlist/auth constraints
 
 - Use UUID primary keys, timezone-aware timestamps, and `NUMERIC(14,2)` for prices
   and budgets. Store currency as a validated three-letter code. Keep unknown values null.
@@ -321,14 +387,18 @@ erDiagram
 - Invitation tokens are high-entropy random values stored only as cryptographic digests.
   Each invitation permits one acceptance; `accepted_by_member_id` and `accepted_at`
   must either both be null or both non-null. An accepted token is retained for
-  same-user idempotent retries. `revoked_at` blocks new acceptance, not existing membership.
+  auditing/replay rejection. All consumed tokens reject subsequent accept attempts,
+  including the same user; recovery reads existing membership through the event list.
+  `revoked_at` blocks acceptance, not existing membership.
   Expiry cannot exceed signup deadline on creation; acceptance always checks the
   current deadline too. Index `(event_id, expires_at)` and unique `token_hash`.
-- Invitation `delivery_method IN ('link', 'email')`, default link. Email delivery
-  requires a normalized `recipient_email`, `idempotency_key`, and canonical request hash;
-  link delivery leaves these fields null. Destination email is not identity verification
-  or an acceptance restriction. Add a partial unique index `(event_id, idempotency_key)`
-  for email rows so repeated create/resend requests cannot enqueue another invitation.
+- Required invitation_type IN ('email_bound', 'shareable_link'), with no default.
+  CHECK email_bound has a nonempty normalized recipient_email, idempotency_key,
+  and request_hash; shareable_link has all three null. There is no separate delivery_method.
+  Type and recipient_email are immutable: enforce via a migration-defined BEFORE UPDATE
+  guard as well as immutable API schemas. Do not permit an email-to-link fallback update.
+  Add a partial unique index `(event_id, idempotency_key)` for email_bound rows so
+  repeated create/resend requests cannot enqueue another invitation.
   The same key with a different request hash is a conflict; compare under the event lock.
 - Add `UNIQUE(id, event_id)` on invitations and a composite self-reference
   `(replaces_invitation_id, event_id)` for a failed email invitation's replacement.
@@ -339,7 +409,13 @@ erDiagram
   `(accepted_by_member_id, event_id)` so invitation acceptance references the same event.
   Leave the default MATCH SIMPLE behavior so an unaccepted nullable member is valid.
 - Invitation acceptance and roster/state transitions lock the event before invitation
-  or membership rows. Sharing mutations first lock the wishlist owner's user row
+  or membership rows; acceptance additionally locks the authenticated user FOR NO KEY
+  UPDATE before the event. Under that lock reload current email/email_verified_at.
+  For email_bound require verified email equality; shareable_link has no email-specific
+  gate. Existing JWT claims/cached user state cannot satisfy this invariant. All failures
+  roll back without consumption or membership/notification writes. An already-active
+  member can consume a valid unused invitation without another capacity slot; removed
+  members cannot reactivate. Sharing mutations first lock the wishlist owner's user row
   `FOR NO KEY UPDATE`, then the event, then referenced saved-item/product rows.
   Check deadlines using a fresh server/database clock after obtaining locks, not a
   transaction-start timestamp that can predate a long lock wait. Revalidate state,
@@ -411,8 +487,17 @@ assignments, duplicate recipients, and cross-owner shares independently of API c
 
 ## Email outbox, notifications, and dashboard queries
 
-- The email outbox has one row per email invitation (`UNIQUE(invitation_id)`). Insert
-  it in the same transaction as its invitation. Status is `queued`, `sending`, `sent`,
+- Reuse email_outbox for two message_type values: event_invitation and email_verification.
+  This is the target shared schema. The implemented verification stage has no invitation_id
+  column, requires verification_token_id, and allows only message_type=email_verification;
+  add the invitation target and replace the CHECK in the later event forward migration.
+  Invitation_id and verification_token_id are nullable FKs with separate unique indexes.
+  CHECK exactly one target exists and matches message_type: event_invitation requires
+  invitation_id only; email_verification requires verification_token_id only. Verification
+  targets have ON DELETE CASCADE. An invitation outbox target must be email_bound,
+  enforced on insertion under the invitation lock; a CHECK cannot query another table.
+  Insert each job in the same transaction as its invitation or verification token.
+  Status is `queued`, `sending`, `sent`,
   `failed`, or `suppressed`; attempts are nonnegative, with at most three automatic
   attempts including reclaimed stale sends. Index `(status, next_attempt_at)` and
   processing claim time for due-job lookup and recovery.
@@ -420,9 +505,10 @@ assignments, duplicate recipients, and cross-owner shares independently of API c
   completion updates are conditional on that token and a live lease; stale workers
   cannot overwrite a reclaimed job. Expired leases receive a new token on recovery.
 - Queued/sending jobs require an authenticated-encrypted payload containing the
-  invitation link and needed template data. Keep its key in server configuration,
+  invitation or verification link and needed template data. Keep its key in server configuration,
   never in PostgreSQL or client bundles. Invitation records contain only token hashes;
-  the encrypted outbox copy is the explicit temporary exception needed for delivery.
+  verification token records also contain only digests; the encrypted outbox copy is
+  the explicit short-lived exception needed for asynchronous delivery, never plaintext.
   Clear the payload when sent, finally failed, or suppressed. Store generic failure
   codes only; do not retain provider error bodies, plaintext tokens, or rendered emails.
 - Delivery workers use row claims with leases and check invitation acceptance,
@@ -432,6 +518,11 @@ assignments, duplicate recipients, and cross-owner shares independently of API c
   overwrite a newer claim. Use the job UUID as a stable provider/message identifier
   where supported. A crash after SMTP acceptance can duplicate a send; `sent_at`
   means provider acceptance only. A manual replacement gets a new job and token.
+  Verification messages instead check the token/user's current email, verified state,
+  revocation/consumption, and expiry; they need no event. Claim transaction commits
+  before business validation, and no later user/event lock is acquired while retaining
+  a prior outbox row lock. Business validation uses the documented user-first order;
+  stale/invalid jobs are suppressed with payload cleanup. No locks cover network calls.
 - Per-host/per-recipient limits require an event creation actor. The current single-host
   model derives that actor from `events.host_user_id`; index invitation creation time
   and normalized recipient email for rate-limit lookups. Enforce both limits transactionally
@@ -441,11 +532,23 @@ assignments, duplicate recipients, and cross-owner shares independently of API c
   advisory lock scoped to provider/day, acquired before any user/event lock when needed.
   Calculate reservations from existing outbox rows; reserve retry headroom instead of
   adding a separate queue/rate-limit infrastructure. Quota checks and reservations must
+  persist send_window_date/send_window_attempts per job so retries crossing a UTC day
+  do not lose same-day send accounting. Admission reserves remaining retry attempts;
+  actual worker submissions increment counters before network I/O, conservatively
+  charging crashes. Pre-send quota deferrals consume no attempt. The verification-only
+  stage can use the configured shared budget; reserve verification capacity when the
+  event-invitation admission policy is introduced.
+  Quota checks and reservations must
   account for jobs spanning reset boundaries and provider consumption outside this app.
   Provider throttling/quota defers a job via `next_attempt_at` without an immediate retry
   loop. A pre-send budget deferral consumes no send attempt; an actual provider call
   does. Recheck invitation validity when a deferred job becomes due. Global admission
-  failure creates neither an invitation nor a job; manual-link invites remain available.
+  invitation admission failure creates neither an invitation nor a job; separate explicit
+  general-link creation remains available, never a conversion of the rejected bound invite.
+  Reserve a configurable share of the shared allowance for verification. Do not
+  automatically offer a bearer token for a failed email_bound job: only a separate
+  host-confirmed shareable_link creation has general-link semantics. Replacements
+  retain the same immutable invitation_type/recipient_email and revoke the predecessor.
 - Notifications have `UNIQUE(user_id, dedupe_key)` and type
   `INVITATION_ACCEPTED`, `DRAW_READY`, or `EVENT_CANCELLED`. Derive dedupe keys
   from type plus accepted membership ID, draw ID, or cancelled event ID respectively.
@@ -499,15 +602,28 @@ assignments, duplicate recipients, and cross-owner shares independently of API c
 ## Planned migration order
 
 1. Existing `0af0758f86b3`: enable vector extension.
-2. Users (platform role and organization label) and refresh sessions for authentication.
-3. Products, saved items, collections, and memberships when implementing wishlist features.
-4. Preferences and embedding state, permission-cleared seed import, and recommendations.
-5. Events → memberships → link invitations → explicit wishlist shares.
-6. Draws and assignments, with same-event constraints and concurrency tests.
-7. Email-invitation fields/outbox → notifications after the link-and-draw flow works.
+2. Existing 95f98a3bde87: users and rotating refresh sessions; do not rewrite its history.
+3. Implemented forward migration fee2381c2362: nullable users.email_verified_at (existing rows null),
+   email_verification_tokens, and the shared outbox initially supporting verification.
+   Add the event-invitation target FK/check when event_invitations exists. Verification
+   issuance/sending now precedes email-bound invitation rollout; it cannot wait until
+   the old late email-only milestone.
+4. Products, saved items, collections, and memberships when implementing wishlist features.
+5. Preferences and embedding state, permission-cleared seed import, and recommendations.
+6. Events → memberships → shareable_link invitations → explicit wishlist shares.
+7. Draws and assignments, with same-event constraints and concurrency tests.
+8. Email_bound invitations (immutable type/email, checks/indexes/update guard) and
+   invitation outbox target → notifications after the link-and-draw flow works.
 
 The full ERD describes the target schema, not a requirement to create all tables in
-the first migration. Add email-only columns and constraints with the email stage.
+the first migration. Verification uses its own forward schema change; older migrations
+are unchanged. Refresh_sessions needs no change for verification
+alone; email_change revocation reason is added only if future account email editing ships.
+Event invitation tables/targets are not implemented yet, so no invitation data backfill is needed.
+If earlier proposed delivery_method rows are ever deployed before this revision lands,
+migrate email to email_bound only with a valid recipient, link to shareable_link, revoke
+unbound/ambiguous email invites, and preserve token hashes. Never generalize old email
+invites to bypass verification. Check target immutability guards after any backfill.
 
 Review every generated migration, including partial/expression indexes, pgvector
 column imports, checks, and composite foreign keys. Test migrations against an empty
@@ -525,3 +641,11 @@ coverage, canonical saved-listing exclusion, and rejection of invalid composite 
 Run migrations from an empty database and from each prior revision. Also verify refresh
 rotation/replay/logout commits and stale worker lease rejection. Passing documentation
 checks does not establish any of these runtime properties.
+
+Verification/invitation tests additionally race two confirmations, resend versus confirm,
+user-email reset versus verification/acceptance, and two acceptance attempts with one
+token. Exactly one verification can consume; at most one new member consumes an invite.
+Mismatch/unverified/expired/revoked/full/closed failures must leave it unused. Prove the
+new outbox exact-one-target CHECK/FKs, active-token unique index, normalized recipient
+CHECK and immutable type/email guard. General links remain eligible without verification.
+No runtime tests or migrations are implemented by these documentation changes.

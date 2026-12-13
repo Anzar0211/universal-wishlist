@@ -1,7 +1,13 @@
 # Initial REST API contracts
 
-Status: proposed MVP contracts for web and mobile. Only unversioned `GET /health`
-and `GET /ready` are currently implemented. Other routes below are planned.
+Status: MVP contracts for web and mobile. Authentication and current-user profile
+routes, plus unversioned `GET /health` and `GET /ready`, are implemented locally.
+Other routes below are planned; production HTTPS/browser acceptance is still pending.
+Revision status: verified-email auth is implemented locally. Registration/resend now
+return generic 202; login/refresh/profile expose nullable email_verified_at. A verification
+outbox and SMTP worker are implemented, disabled until configured. All event invitation
+behavior and frontend confirmation/resume below remain planned; no actual provider
+delivery or production browser acceptance is claimed.
 Related: [architecture](architecture.md), [database ERD](database-erd.md).
 
 ## Conventions
@@ -20,21 +26,23 @@ Related: [architecture](architecture.md), [database ERD](database-erd.md).
 - Planned error format: `{"error": {"code": "VALIDATION_ERROR", "message": "Invalid request", "fields": []}}`.
   Validation entries contain field paths and messages, never submitted passwords/tokens.
   Use `409` for conflicts, `422` for validation/extraction failure, `429` for rate limits,
-  and `503` for unavailable dependencies. Standardizing FastAPI errors is future work.
+  and `503` for unavailable dependencies. Implemented v1 errors use this envelope;
+  health/readiness retain their existing unversioned format.
 
 ## Authentication
 
-| Method | Path                    | Request                                                           | Success                                          |
-| ------ | ----------------------- | ----------------------------------------------------------------- | ------------------------------------------------ |
-| POST   | `/auth/register`        | `email`, `password`, `display_name`, optional `organization_name` | `201`, user object; login separately             |
-| POST   | `/auth/login`           | `email`, `password`, `client_type: web or mobile`                 | `200`, token response                            |
-| POST   | `/auth/refresh`         | Web: cookie; mobile: `refresh_token`                              | `200`, rotated token response                    |
-| POST   | `/auth/logout`          | Web: cookie; mobile: `refresh_token`                              | `204`, revoke session; clear web cookie          |
-| GET    | `/users/me`             | Access token                                                      | `200`, current user                              |
-| PATCH  | `/users/me`             | Optional `display_name`, `organization_name`                      | `200`, updated user                              |
-| POST   | `/auth/change-password` | Access token, `current_password`, `new_password`                  | `204`, revoke all refresh sessions; log in again |
+| Method | Path                    | Request                                                                               | Success                                          |
+| ------ | ----------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| POST   | `/auth/register`        | `email`, `password`, `display_name`, optional `organization_name`, `invitation_token` | `202`, generic enrollment acknowledgment         |
+| POST   | `/auth/login`           | `email`, `password`, `client_type: web or mobile`                                     | `200`, token response                            |
+| POST   | `/auth/refresh`         | Web: cookie; mobile: `refresh_token`                                                  | `200`, rotated token response                    |
+| POST   | `/auth/logout`          | Web: cookie; mobile: `refresh_token`                                                  | `204`, revoke session; clear web cookie          |
+| GET    | `/users/me`             | Access token                                                                          | `200`, current user                              |
+| PATCH  | `/users/me`             | Optional `display_name`, `organization_name`                                          | `200`, updated user                              |
+| POST   | `/auth/change-password` | Access token, `current_password`, `new_password`                                      | `204`, revoke all refresh sessions; log in again |
 
-User object: `id`, `email`, `display_name`, `organization_name`, `created_at`, `updated_at`.
+User object: `id`, `email`, `display_name`, `organization_name`, `created_at`, `updated_at`,
+`email_verified_at` (UTC timestamp or null, server-controlled).
 Organization name is optional, trimmed, 1–150 characters when set; `null` clears it.
 It is self-declared, grants no permissions, and is not verified organization membership.
 Ordinary event rosters/assignment responses exclude email and organization name.
@@ -44,6 +52,75 @@ host/participant roles are resolved for each event, not granted through registra
 Normalize email and enforce uniqueness. Passwords: 12–128 characters, no silent
 truncation, no composition rules; hash with Argon2id. Display name: 1–100 characters.
 Login failures return generic `401 INVALID_CREDENTIALS`.
+
+### Registration and verification contract
+
+Use the same normalization for accounts, invitation recipients, verification snapshots,
+and requests: validated email, surrounding whitespace removed, then lowercase the full
+address, matching the current account policy. Do not strip plus tags or dots or apply
+provider-specific alias rules. Email editing is not accepted by `/users/me`.
+
+Registration validates the existing field limits; optional `invitation_token` is a secret
+string of 40–256 characters. If supplied, validate the invitation without consuming it.
+For `email_bound`, submitted normalized email must equal recipient_email or return
+`403 INVITATION_EMAIL_MISMATCH`, even if the form was prefilled/locked. Invalid,
+expired, revoked, or used context uses the invitation errors below before account creation.
+The general signup page can omit invitation_token; a different account created there
+still cannot accept an email-bound invitation. Login accepts only its normal credentials
+and client_type, not an invitation or client verification flag; pending context stays in
+the client. Successful login/refresh includes current email_verified_at but never treats
+a stale JWT/profile snapshot as proof for invitation acceptance.
+
+Until event invitation validation is implemented, supplying invitation_token fails
+closed with `404 INVITATION_INVALID` and creates no account; it is never silently
+ignored. The token/email checks above describe the later invitation-aware flow.
+
+For syntactically valid new/existing email signup without invitation context, response is always
+`202 {"status":"accepted","message":"If applicable, check your email or sign in to continue."}`.
+Do not return user IDs, tokens, verification state, delivery status, or existence hints.
+Create a new unverified account; never modify an existing account/password/profile or
+automatically sign in. If verification sending is configured and budget permits, atomically
+create the new user's verification token/outbox job too. If globally unavailable, retain
+the unverified account and the same 202 response; capabilities/UI explain that email
+verification is unavailable, and later resend can issue a token. Existing-account signup
+is a generic no-op; it must not revoke a valid token. Keep work/timing comparable.
+
+| Method | Path                               | Authentication / request                                              | Success                                               |
+| ------ | ---------------------------------- | --------------------------------------------------------------------- | ----------------------------------------------------- |
+| POST   | `/auth/email-verification/confirm` | Token possession; no login required; JSON `token` (40–256 characters) | `204`, token consumed and bound user's email verified |
+| POST   | `/auth/email-verification/resend`  | Public; JSON `email` (validated, maximum 254 characters)              | `202`, same generic acknowledgment as registration    |
+
+Confirmation checks SHA-256 digest, user/email binding, fresh expiry, revocation, and
+consumption under user-then-token locks. Only the locked token's user/email is verified;
+no user ID/email/verified flag is accepted in the body. Unknown, consumed, revoked, or
+email-snapshot-mismatched tokens return `400 INVALID_VERIFICATION_TOKEN`; an otherwise
+valid expired token returns `410 VERIFICATION_TOKEN_EXPIRED`. Success commits
+email_verified_at and consumed_at atomically, creates no session/membership, and never
+returns user/account details. Concurrent confirmation has exactly one 204; subsequent
+attempts are invalid. The UI refetches `/users/me` for its current session and switches
+accounts if necessary. Opening a verification GET page alone performs no confirmation.
+
+Verification lifetime: 60 minutes. Resend for an existing unverified email, when eligible,
+atomically revokes old outstanding tokens and enqueues one replacement. Unknown or
+already-verified emails receive the same 202 with no job. Cooldown/quota suppression
+also receives that response and preserves old tokens; do not expose account-specific
+429 or SMTP state. Initial configurable limits: registration 5/hour/IP; resend 5/hour/IP,
+one issue per 60 seconds/email and 3/hour/user-email; confirmation 10/minute/IP. Public
+IP limits return `429 RATE_LIMITED` with Retry-After independent of account existence;
+count known/unknown addresses identically at the public boundary. Shared provider budget
+reserves verification capacity; no public response reveals account-specific delivery.
+
+Browser POSTs use existing JSON/Origin/CSRF requirements; native requests use the
+existing X-Client-Type transport. All token responses/errors are no-store, with request
+body logging disabled/redacted. Mail links use `/verify-email#token=<secret>` and require
+an explicit confirm action. Tokens exist only as digests in verification records, with
+the short-lived encrypted outbox exception. No token appears in logs or errors.
+
+Unverified users may log in, use personal features, and accept eligible shareable links.
+Email-bound acceptance and creation require current verified email state. Future email
+changes reset verification, revoke outstanding verification tokens and refresh families,
+and suppress old verification mail; old invitation recipients stay unchanged. This will
+require adding `email_change` to refresh revocation reasons if that feature is implemented.
 
 Token response: `access_token`, `token_type: bearer`, `expires_in` (seconds), `user`.
 Mobile additionally receives `refresh_token`; web receives it only as an HttpOnly
@@ -66,6 +143,9 @@ requests cannot bypass these checks by claiming `client_type=mobile`. Native req
 use explicit body-token transport without cookies; do not treat an arbitrary client type
 as a permission grant. Credentialed local CORS uses exact origins, never `*`; production
 same-origin proxy headers are accepted only from trusted infrastructure.
+Native auth POSTs explicitly send `X-Client-Type: mobile` with no Origin, Cookie, or
+Sec-Fetch headers; login JSON must also select `client_type: "mobile"`. Browser auth
+uses the allowed Origin and CSRF header instead. Swagger requests need the same headers.
 Mobile login/refresh never sets a browser refresh cookie. Browser credentialed requests
 cannot opt out of CSRF validation by changing a JSON field or sending an old cookie.
 
@@ -79,7 +159,8 @@ or expired sessions after CSRF/transport validation. Logout does not log out oth
 devices or immediately invalidate already-issued access JWTs; their maximum remaining
 lifetime is 15 minutes. Password change revokes all families. Production acceptance
 requires browser tests for these behaviors through the real HTTPS proxy, not only
-API tests. These are future requirements, not existing security behavior.
+API tests. Local authentication tests cover these API/cookie rules; real deployed
+browser acceptance and client token storage integration remain pending.
 
 ## Collections
 
@@ -229,15 +310,18 @@ and current ready embeddings; empty fallback is not evidence the seeded MVP is c
 ## Runtime capabilities
 
 `GET /capabilities` is unauthenticated and returns only public runtime flags, initially
-`email_invitations_enabled` (boolean). True requires validated sender configuration and
+`email_invitations_enabled` and `email_verification_enabled` (booleans). True requires validated sender configuration and
 completed activation; it does not guarantee inbox delivery or remaining provider quota.
 No hostnames, keys, account identifiers, or private job counts are exposed. Return
-`Cache-Control: no-store`. Clients use false to offer link invitations without promising
-email sending; create/resend still enforce all checks independently.
+`Cache-Control: no-store`. Clients explain globally unavailable verification/delivery
+without exposing individual account state. A host may explicitly choose a separate
+general link when email is unavailable, never downgrade an email-bound invitation;
+create/resend still enforce all checks independently.
 
 ## Event authorization and lifecycle
 
-All event routes below are protected and use `/api/v1`. An app admin has no implicit
+All event routes below use `/api/v1` and are protected except the explicitly public
+invitation preview. An app admin has no implicit
 host, assignment, or event-wishlist access. Only the current event host can perform
 host operations; membership and ownership are read from the database on every request.
 Return `404` for outsiders; return `403 HOST_REQUIRED` or `403 PARTICIPATION_REQUIRED`
@@ -277,17 +361,17 @@ acquiring a second membership. Creating an event creates its host membership ato
 
 ### Membership and invitation links
 
-| Method | Path                                             | Request / permission                           | Success                                                   |
-| ------ | ------------------------------------------------ | ---------------------------------------------- | --------------------------------------------------------- |
-| GET    | `/events/{event_id}/members`                     | Active member; pagination                      | `200`, roster projections                                 |
-| PATCH  | `/events/{event_id}/members/me`                  | Self; `participates` boolean, open signup only | `200`, own membership                                     |
-| DELETE | `/events/{event_id}/members/me`                  | Non-host self, open signup only                | `204`, withdraw and remove shares                         |
-| DELETE | `/events/{event_id}/members/{member_id}`         | Host; non-host target, open signup only        | `204`, mark removed and remove shares                     |
-| POST   | `/events/{event_id}/invitations`                 | Host, open signup; delivery options below      | `201` link invitation or `202` queued email               |
-| GET    | `/events/{event_id}/invitations`                 | Host; pagination                               | `200`, invitation metadata, no tokens                     |
-| DELETE | `/events/{event_id}/invitations/{invitation_id}` | Host; revoke an unused invitation              | `204`, idempotent                                         |
-| POST   | `/invitations/preview`                           | Logged-in user; `token`                        | `200`, limited event summary                              |
-| POST   | `/invitations/accept`                            | Logged-in user; `token`                        | `201`, event and own membership; `200` on same-user retry |
+| Method | Path                                             | Request / permission                           | Success                                                                                 |
+| ------ | ------------------------------------------------ | ---------------------------------------------- | --------------------------------------------------------------------------------------- |
+| GET    | `/events/{event_id}/members`                     | Active member; pagination                      | `200`, roster projections                                                               |
+| PATCH  | `/events/{event_id}/members/me`                  | Self; `participates` boolean, open signup only | `200`, own membership                                                                   |
+| DELETE | `/events/{event_id}/members/me`                  | Non-host self, open signup only                | `204`, withdraw and remove shares                                                       |
+| DELETE | `/events/{event_id}/members/{member_id}`         | Host; non-host target, open signup only        | `204`, mark removed and remove shares                                                   |
+| POST   | `/events/{event_id}/invitations`                 | Host, open signup; delivery options below      | `201` link invitation or `202` queued email                                             |
+| GET    | `/events/{event_id}/invitations`                 | Host; pagination                               | `200`, invitation metadata, no tokens                                                   |
+| DELETE | `/events/{event_id}/invitations/{invitation_id}` | Host; revoke an unused invitation              | `204`, idempotent                                                                       |
+| POST   | `/invitations/preview`                           | Optional auth; JSON `token`                    | `200`, limited summary and account action, no consumption                               |
+| POST   | `/invitations/accept`                            | Required auth; JSON `token`                    | `201` new membership or `200` existing active membership; consumes a valid unused token |
 
 Roster projections: membership `id`, `display_name`, computed `role`, `participates`,
 `joined_at`. Exclude emails, assignments, shared-item counts, and wishlist contents.
@@ -295,31 +379,93 @@ Active hosts can see withdrawn/removed membership metadata via an optional
 `include_inactive=true`; other members cannot. Host membership cannot withdraw,
 be removed, or transfer ownership in the MVP.
 
-Each invitation is single-use and bearer-based, not email-bound. The create UI must
-explain that anyone receiving the link can claim it. Expiry defaults to signup deadline
-and cannot exceed it; all acceptance paths also check the current event deadline.
-For link delivery, return the raw token only on creation, store its digest, and construct
-the join link as `<WEB_BASE_URL>/join#token=<token>`. Email delivery queues the encrypted
-link without returning its token to the client. Mobile supports manual token entry initially.
-Preview exposes only event name, host display name, budget/currency, deadline,
-exchange time, and whether signup is open; never the roster or assignment information.
+Use exactly one discriminator: required `invitation_type: email_bound | shareable_link`.
+Email-bound invites require immutable normalized recipient_email and verified matching
+user email at acceptance; possession alone is insufficient. Shareable links have no
+recipient_email and retain eligibility without an email-verification requirement. Type
+cannot change after creation. No delivery_method field remains. Email availability or
+verification failure must never convert an email-bound invitation to a general link.
 
-Atomically lock the event and invitation during acceptance. A valid first acceptance
-creates an active participating membership. Repeating with the same user and consumed
-token returns the existing active membership without modifying it. Consumption by a
-different user returns `404 INVITATION_INVALID`. A valid unused invitation presented
-by an already-active member returns that membership without consuming the token.
-Expired/revoked/unknown tokens return `404 INVITATION_INVALID`; locked or full events
-return `409 EVENT_LOCKED` or `409 EVENT_FULL`. A withdrawn/removed membership cannot
-be reactivated by an invitation in the MVP (`409 MEMBERSHIP_INACTIVE`). Token-bearing
-responses use `Cache-Control: no-store`; rate-limit preview, creation, and acceptance.
-Revoking an invitation does not remove an already joined member.
+Both routes take a secret token string of 40–256 characters, never a token in a query
+parameter. Expiry defaults to signup_deadline and cannot exceed it. General links are
+`<WEB_BASE_URL>/join#token=<token>`. Email-bound links add `&email=<URL-encoded invited
+email>` to that fragment solely to support a locked signup prefill. The email/token
+fragment is untrusted input; signup and acceptance enforce the stored recipient on
+the backend. Remove fragments after capture, disable analytics/third-party scripts on
+join/verify pages, use no-referrer, and do not nest the invitation into a verification URL.
+
+Preview is public for a valid token, rate-limited, POST-only, and no-store. Response:
+`invitation_type`, `expires_at`, limited `event` (`name`, `host_display_name`, `gift_budget`,
+`currency`, `signup_deadline`, `exchange_at`, `signup_open`), `recipient_email_hint`
+(masked for email-bound, null for general links), and `next_action`. Anonymous valid
+preview returns `login_or_signup`; authenticated next_action is `switch_account`,
+`verify_email`, or `accept` according to the caller's own current database state.
+Never return has_account, email-exists, user IDs, full recipient email, roster, notes,
+assignments, member lists, or token digests. A matching authenticated user already sees
+their own full email through `/users/me`; preview does not need to disclose it separately.
+Masked hints reveal at most the first local/domain characters and no account state.
+The client must offer both login and signup without inferring which exists.
+
+Acceptance resolves the digest without locking only to locate the event, then locks
+the authenticated user FOR NO KEY UPDATE, event, invitation, and membership in that
+order. Reload current user email/email_verified_at and all token/state predicates after
+locking; do not trust an earlier ORM instance or JWT email claim. For email_bound,
+reject mismatch before checking verification; general links skip both email-specific
+checks. Then enforce signup status/deadline, capacity, active membership eligibility,
+and single-use state. New membership plus invitation consumption commit together.
+An already-active member can consume a valid unused invitation and receive 200 without
+another membership/capacity slot; all consumed tokens subsequently return 409, including
+same-user retries. Recover a lost successful response through GET /events. Withdrawal
+or removal is not reactivated. Any failed acceptance rolls back without consumption
+or membership/notification creation. Revocation never removes an existing membership.
+
+| Condition                                             | HTTP / error code                                          |
+| ----------------------------------------------------- | ---------------------------------------------------------- |
+| No valid authentication on accept                     | `401` / existing authentication error                      |
+| Unknown or malformed token                            | `404 INVITATION_INVALID` (schema-invalid type/length: 422) |
+| Known revoked token                                   | `410 INVITATION_REVOKED`                                   |
+| Known expired token                                   | `410 INVITATION_EXPIRED`                                   |
+| Known consumed token                                  | `409 INVITATION_ALREADY_USED`                              |
+| Valid email-bound token, different current user email | `403 INVITATION_EMAIL_MISMATCH`                            |
+| Matching email but unverified                         | `403 EMAIL_VERIFICATION_REQUIRED`                          |
+| Closed/non-open event or signup deadline reached      | `409 EVENT_LOCKED`                                         |
+| No room for a new member                              | `409 EVENT_FULL`                                           |
+| Withdrawn/removed membership                          | `409 MEMBERSHIP_INACTIVE`                                  |
+
+For known tokens, check revoked → expired → consumed before eligibility errors; do
+not return event/account details in errors. Preview and invitation-bound registration
+use the same invalid/revoked/expired/used errors without consuming anything. Public
+preview 30/minute/IP and accept 10/minute/user are initial configurable limits, backed
+by public IP abuse protection too. Preserve all event/share/assignment authorization.
+
+### Invitation resume in Next.js and Expo
+
+Persist only pending token/type/expiry, optional untrusted email prefill, and the fixed
+join route: web same-tab sessionStorage, Expo secure storage. Retain it through login,
+signup, verification, and intentional account switching; do not persist arbitrary return
+URLs or put tokens into auth request URLs. Clear expired/discarded/successful context.
+Verification-required and wrong-account states retain context; show the current account
+and masked invitation hint, offer switch account, and never claim email was verified
+from the form. Email-bound signup locks the delivered invited-email prefill and sends
+invitation_token; if prefill is absent, ask the user for the invited address and validate it.
+
+After explicit verification in the same or another browser tab, refetch `/users/me` on
+focus/return and refetch preview. Confirming another user's token must not mark the
+current session verified. On mobile, the mailbox link can confirm on web; the mobile
+app retains pending context and refetches on foreground. Offer explicit Accept only
+when eligible, never auto-join on login/signup/verification. Display expired, used,
+revoked, mismatch, verification-required, and success states without exposing private
+event contents. Successful acceptance navigates to the separate Secret Santa card/section;
+event_wishlist_shares and personal collection boundaries are unchanged.
 
 ### Invitation email delivery
 
-Creation body: optional `expires_at`, `delivery_method` (`link` default, or `email`),
-and `recipient_email` (required only for email, validated and normalized). This email
-is the delivery destination, not verified identity or an organization-membership check.
+Creation body: required `invitation_type`, optional expires_at. For email_bound require
+normalized recipient_email (maximum 254 characters) and Idempotency-Key; it is the
+immutable identity binding, not just a delivery destination. The host must have a
+verified current email or receive `403 EMAIL_VERIFICATION_REQUIRED`. For shareable_link,
+recipient_email is forbidden (even null), no email job is created, and no verified-host
+requirement is added. Reject delivery_method and unknown input fields with 422.
 One request creates one invitation; a host sending several addresses submits individual
 requests and receives separate statuses. Limit to 100 created invitations per host per
 hour and 5 email invitations per normalized recipient/event per hour, including replacements;
@@ -327,16 +473,19 @@ these initial limits are configurable, enforced server-side, and return `429` wh
 Additionally enforce an application-wide daily email-send budget below the current
 provider account quota, reserving capacity for retries. Admission returns
 `429 EMAIL_QUOTA_EXCEEDED` with Retry-After if there is no delivery budget; create no
-new invitation/job, retain user input, and offer manual-link creation. Link invitations
+new invitation/job and retain user input. A separate general-link creation requires an
+explicit host choice explaining its broader access; never silently convert or reuse
+the email-bound token. General invitations
 remain subject to their own abuse limit but do not consume email quota. Never hardcode
 a provider marketing allowance as guaranteed account capacity.
 
-For email creation require `Idempotency-Key` (a client-generated UUID). Store a unique
+For email-bound creation require `Idempotency-Key` (a client-generated UUID). Store a unique
 event/key and canonical request hash. The same key/body returns the original queued
 invitation response without creating/sending another; reuse with a different body returns
 `409 IDEMPOTENCY_CONFLICT`. Keep this record for the event lifetime. The link creation
-response contains `id`, `expires_at`, `token`, `invite_url`. The email response contains
-`id`, `expires_at`, `recipient_email`, `delivery_status`, `delivery_job_id`, without token/link.
+response contains `id`, `invitation_type: shareable_link`, `expires_at`, `token`, `invite_url`.
+The email response contains `id`, `invitation_type: email_bound`, `expires_at`,
+`recipient_email`, `delivery_status`, `delivery_job_id`, without token/link.
 Both responses and host invitation lists use no-store caching. Lists expose recipient
 email only to the host, never ordinary members or the admin dashboard.
 
@@ -345,10 +494,11 @@ delivery. Status is `queued`, `sending`, `sent`, `failed`, or `suppressed`; expo
 failure codes only, never SMTP credentials/provider response bodies. `sent` means provider
 acceptance, not inbox receipt. The host polls the existing invitation-list route for status.
 If sending is disabled/misconfigured, return `503 EMAIL_UNAVAILABLE` without creating
-an invitation; the UI retains addresses and offers a manual link instead.
+an invitation; the UI retains addresses and may offer separate explicit general-link
+creation with its access warning, never an automatic fallback or same-token downgrade.
 
 `POST /events/{event_id}/invitations/{invitation_id}/resend` requires host permission,
-open signup, an unaccepted/unrevoked/unexpired email invitation in final `failed` state,
+verified host email, open signup, an unaccepted/unrevoked/unexpired email_bound invitation in final `failed` state,
 and a fresh Idempotency-Key. Atomically revoke the failed invitation and create a
 replacement invitation with a fresh token and email job for the same address/expiry.
 Return `202` with replacement metadata. A retry with the same key returns the same
@@ -367,9 +517,12 @@ metadata includes these generic codes and `next_attempt_at`, without encrypted p
 Check validity immediately before provider submission; a concurrent revoke can still
 deliver an unusable email. A crash after provider acceptance may cause duplicate mail;
 the single-use invitation remains safe and no exactly-once delivery is promised.
-Messages contain only the event name, host display name, budget/currency, signup and
-exchange dates, and join link. No assignments, shared wishlist contents, reminder
-campaigns, or non-invitation emails are included in this milestone.
+Invitation messages contain only the event name, host display name, budget/currency,
+signup and exchange dates, and email-bound join link with signup prefill. Verification
+messages are the only additional account email: explain the signup/resend request,
+bound address, expiry, and explicit verification action; advise ignoring unsolicited
+requests. No assignments, private wishlist contents, reminder campaigns, or other
+notification emails are included. Both message types share the existing outbox/provider.
 
 ### Event wishlist sharing
 
@@ -502,6 +655,35 @@ returned user lists, search values, tokens, assignment maps, or private wishlist
 No admin write/delete/role-management endpoints or account impersonation are included.
 Provision initial app admins through restricted operational tooling. Do not add
 assignment, recipient wishlist, invitation-token, or email-outbox inspection to this dashboard.
+
+## Verification revision: compatibility and implementation boundary
+
+Implemented auth changes and remaining invitation contracts:
+
+- Implemented POST /auth/register changed from 201/UserResponse and duplicate-email
+  409 to uniform 202; OpenAPI and backend registration tests are updated. Future clients
+  must not expect a user ID, token, or account-existence signal from signup.
+- Login, refresh, GET/PATCH /users/me responses add nullable email_verified_at; it is
+  server-controlled and does not grant invitation permission through cached claims.
+- Proposed invitation creation replaces delivery_method with required invitation_type;
+  recipient_email becomes immutable identity binding for email_bound, absent for links.
+- Proposed preview becomes optional-auth, account-safe, and supports pre-login UX.
+- Proposed acceptance removes same-user consumed-token idempotent success and the
+  unused-token no-consumption shortcut for existing active members. State-specific
+  INVITATION_EXPIRED/REVOKED/ALREADY_USED errors replace the previous catch-all.
+- Implemented email_outbox initially supports verification only, with a required unique
+  verification_token_id and message_type constrained to email_verification. Forward
+  event migrations will add the nullable invitation target and exact-one-target CHECK.
+  Capabilities report email_verification_enabled and false for email_invitations_enabled;
+  enabling verification requires validated SMTP configuration and explicit operator enablement.
+
+The proposed defaults and remaining product decisions are listed in architecture.md.
+Integration acceptance must cover matching verified, mismatched, and matching-unverified
+users; forged signup email; general links; used/expired/revoked tokens; last-slot and
+same-token races; single-use verification, resend races and future email reset; uniform
+public responses; and web/mobile resume. Use real PostgreSQL for race-sensitive tests.
+Existing auth rotation/cookie/CSRF and private wishlist/assignment authorization must
+remain intact. None of these new tests is implemented or claimed passing by this revision.
 
 ## Health endpoints already implemented
 

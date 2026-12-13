@@ -2,6 +2,7 @@ from logging.config import fileConfig
 
 from alembic import context
 
+import app.models  # noqa: F401 -- register all implemented models with Base.metadata
 from app.db.base import Base
 from app.db.session import engine
 
@@ -30,13 +31,22 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
+            version_table_schema=config.attributes.get("version_table_schema"),
         )
 
         with context.begin_transaction():
             context.run_migrations()
 
 
-if context.is_offline_mode():
+if config.attributes.get("connection") is not None:
+    context.configure(
+        connection=config.attributes["connection"],
+        target_metadata=target_metadata,
+        version_table_schema=config.attributes.get("version_table_schema"),
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+elif context.is_offline_mode():
     run_migrations_offline()
 else:
     run_migrations_online()

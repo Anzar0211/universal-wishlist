@@ -1,8 +1,16 @@
 # Wishlist + Secret Santa MVP architecture
 
-Status: Day 1 design. This document describes intended behavior, not completed features.
-Currently implemented: Next.js and Expo starters, FastAPI `/health` and `/ready`,
-PostgreSQL with pgvector, and an Alembic migration enabling the extension.
+Status: MVP design with the backend authentication milestone implemented locally.
+Implemented: Next.js/Expo starters, health/readiness, PostgreSQL/pgvector, user and
+refresh-session models/migrations, auth/profile APIs, server-side authorization
+dependencies, authentication integration tests, and a GitHub Actions workflow.
+Wishlist, catalog, events, client auth screens, and deployment validation remain planned.
+Verified-email auth is now implemented locally: generic 202 registration/resend,
+single-use verification tokens, nullable verified state, and an encrypted verification
+outbox/SMTP worker. Migration fee2381c2362 extends the existing auth schema without
+verifying existing users. Invitation handling and frontend confirmation/resume remain
+planned; SMTP/provider delivery and production browser behavior are not validated.
+See [backend setup](../services/api/README.md) for runnable commands and current limits.
 
 Related documents: [API contracts](api-contracts.md), [database ERD](database-erd.md).
 
@@ -22,7 +30,8 @@ Keep both clients simple. Invitations support host-distributed links and invitat
 emails sent from the app. Include a polled in-app notification inbox on web/mobile
 and, after core acceptance tests pass, a minimal read-only web admin user list with
 roles and self-declared organization names. Detailed usage analytics, organization
-grouping, and event-role drilldowns are deferrable. Email is limited to invitations; phone push,
+grouping, and event-role drilldowns are deferrable. Email is limited to invitations and
+account email-verification messages; phone push,
 browser push, live sockets, exclusion rules, redraws, host transfers, organization
 management, and admin editing tools are outside this milestone. Metadata extraction
 is limited to a small set of permitted sources, with manual saving always available.
@@ -95,15 +104,23 @@ opted-in participants to close signup and draw.
 
 1. Creating an event atomically creates its host membership. Set gift budget, currency,
    signup deadline, and exchange date; the host chooses whether to participate.
-2. The host creates one single-use invitation per intended joiner and either distributes
-   the link manually or enters a destination email for server-side delivery. Store only
-   a digest of the high-entropy token in the invitation record; queued email delivery
-   temporarily retains an encrypted link payload as described below. Invitation possession is
-   authorization to join; MVP invitations are not bound to an email or organization.
-   Show this limitation to hosts. Tokens expire no later than signup deadline and can
-   be revoked. Acceptance requires a logged-in user and an atomic token claim.
-3. Invite links open a web join page, using a URL fragment for the token. Exchange it
-   through a POST body; never place tokens in server URL logs, analytics, or referrers.
+2. Use one canonical discriminator, `invitation_type`: `shareable_link` creates a
+   general link with no recipient email; `email_bound` requires an immutable normalized
+   `recipient_email` and email-outbox delivery. There is no separate delivery_method.
+   General links require eligible authentication but do not require verified email.
+   Email-bound acceptance additionally requires the current database user email to
+   match the invitation recipient and `email_verified_at` to be non-null. A forwarded
+   link cannot authorize a different account. Neither type grants organization-wide rights.
+   Store only the invitation digest in its token record; the outbox has the existing
+   short-lived encrypted-payload exception, never plaintext tokens. Preserve single-use,
+   expiry, revocation, event capacity, and signup lifecycle rules for both types.
+3. Invite links open a web join page, using a URL fragment for the token. A valid-token
+   unauthenticated preview exposes only a limited event summary and invitation type,
+   with no roster, assignments, complete recipient email, or account-existence signal.
+   Email links may carry the invited email in the fragment solely for signup prefill;
+   backend registration and acceptance validate it against the immutable invitation.
+   Exchange tokens through POST bodies; never put tokens or emails in server URL logs,
+   analytics, error messages, or referrers. Remove fragments after capturing context.
    Configure this page without third-party scripts and with `Referrer-Policy: no-referrer`.
    Native deep links are deferred; emailed links open the web join page, and mobile
    also supports manual token entry.
@@ -134,6 +151,71 @@ access. The event service is the only additional path to a private product proje
 Removing a saved item removes its event shares. Removing/withdrawing an open-event
 member removes shares; invitations cannot silently reactivate a removed member.
 
+## Verified email ownership and invitation resume
+
+Registration creates an unverified user; migration leaves all existing users unverified
+unless verified ownership was independently established (no such evidence currently
+exists). Successful password login remains available for unverified users, including
+personal wishlists and eligible general-link joining. Email-bound joining and sending
+email-bound invitations require verification. Neither a matching JWT email claim nor
+a client-supplied verification flag is sufficient: re-read the current user row.
+
+Use a dedicated `email_verification_tokens` table: a cryptographically random token
+with at least 256 bits of entropy, SHA-256 digest, user ID, normalized email snapshot,
+creation/expiry, consumption, and revocation timestamps. Initial lifetime is 60 minutes.
+Confirmation is an explicit POST, never a GET side effect from an email scanner. A
+valid token proves only its bound user's current email; it does not create a session,
+accept an invitation, change roles, or verify a different logged-in account. Consumption
+and setting `email_verified_at` commit atomically under user-then-token locks. A reused,
+revoked, wrong-email, or expired token cannot verify anything.
+
+Resend atomically revokes old live verification tokens and creates a replacement plus
+outbox row when delivery is configured and quota/cooldown permit. Preserve existing
+valid tokens when resend cannot enqueue. Public registration/resend responses are
+generic and do not reveal existing accounts, verified state, or account-specific
+throttling. Provider unavailability is a global capability, not an account lookup signal.
+Existing accounts' passwords/profile/verification state are never overwritten by signup.
+Details and concrete limits are in the API contract. Verification delivery shares the
+existing worker/provider quota, with reserved capacity so event invitations cannot
+starve account verification. No new mail infrastructure or paid service is introduced.
+
+User email editing remains outside the MVP profile API. A future email-change feature
+must lock the user, reset verified state, revoke all outstanding verification tokens
+and suppress their mail jobs, revoke refresh families, and require ownership proof of
+the new email. Pending email-bound invitations do not follow account email changes;
+their recipient stays immutable. Compare verification email snapshots to the locked
+current email, even if an old link has not expired. Changing an email away and back
+must not revive revoked tokens. Refresh-session transport/rotation and CSRF remain as
+documented; verification is not a new login or refresh mechanism.
+
+Next.js/Expo resume flow:
+
+1. Capture invitation token, type, expiry, optional untrusted email prefill, and the
+   fixed local join destination. Web uses same-tab sessionStorage with a bounded TTL;
+   Expo uses secure local storage. Do not store JWTs there or accept arbitrary return URLs.
+2. Preview before login. For email-bound signup, prefill/lock the email from the delivered
+   fragment, or ask the recipient to enter it if absent. Send `invitation_token` with
+   registration; the backend enforces normalized recipient equality even if the field
+   or fragment was edited. Never reveal the full recipient through public preview.
+3. Existing users log in; wrong accounts see a masked hint and an account-switch action.
+   Preserve only pending invitation context while clearing the previous auth session.
+4. A matching unverified account requests verification and confirms the mailbox link.
+   Verification links carry only the verification token; do not nest invitation tokens.
+   The original join tab retains its context and refetches `/users/me` on focus. A
+   verification tab must not guess which account/session to sign in. Expo likewise
+   refetches profile on return; web confirmation works without a native deep link.
+5. After matching verified authentication, show an explicit Accept button. Preview,
+   signup, login, verification, and switching accounts never consume the invitation.
+6. Acceptance locks the user first, then event, invitation, and membership; validate
+   email/verification under those locks before any write. Membership and token
+   consumption commit together. A consumed token returns ALREADY_USED on retry;
+   recover a lost success response by fetching the user's event list, not rejoining.
+7. Display explicit login/signup, verification-required, account-mismatch, expired,
+   already-used, revoked, and accepted states. Clear pending context on success,
+   explicit discard, or terminal invalidity; preserve it across authentication and
+   temporary verification/delivery failures. The accepted event becomes its separate
+   dashboard card, with no modification of personal collections.
+
 ## Email delivery and in-app notifications
 
 Email sending is a backend operation, never a client-held SMTP credential. Configure
@@ -143,7 +225,10 @@ are checked. Local development can use a mail-capture SMTP service or test adapt
 that validates rendering and queueing, not external delivery. Production delivery
 requires a configured sender and an actual end-to-end delivery check.
 
-An email invitation atomically creates its invitation and durable email-outbox row.
+An email-bound invitation atomically creates its invitation and durable email-outbox row.
+Verification issuance similarly creates its token and mail job atomically. One shared
+outbox uses `message_type` (`event_invitation` or `email_verification`) and exactly one
+corresponding foreign key; it is not invitation-only and has no redundant queue table.
 A lightweight delivery worker, separate from CPU embedding inference, claims due rows
 under PostgreSQL locking, uses bounded retries/backoff and claim expiry, and checks
 event/invitation validity before sending. No Redis/Celery dependency is required for
@@ -152,15 +237,21 @@ Provider acceptance means `sent`, not confirmed inbox delivery. SMTP can accept 
 message just before a worker crashes; retries can deliver duplicates, so use a stable
 message/job identifier and never claim exactly-once email delivery.
 
-The outbox temporarily stores an authenticated-encrypted invitation payload under a
+The outbox temporarily stores an authenticated-encrypted invitation or verification payload under a
 server-only encryption key. Delete the payload after provider acceptance, final failure,
 or suppression; never persist plaintext tokens or log email bodies. Expired/revoked or
 closed-event invitations are suppressed before sending. Revocation racing with a send
 can still deliver a message, but token validation prevents its use. A missing email
-configuration returns an actionable error; manual link invitations remain available.
+configuration blocks email-bound invitation creation with an actionable error. A host
+may separately choose to create a general link after an explicit privacy explanation;
+the system never downgrades, converts, or exposes an email-bound token as an unbound link.
+General-link creation remains independently available. Verification jobs revalidate
+user/email snapshot/token validity before sending, without requiring an event.
 Hosts can see queued/sending/sent/failed/suppressed status, retry a final failure while
 the invitation remains valid using a newly issued replacement invitation, or use a new
-manual link. Sending/replacing invitations is host-only and rate-limited.
+explicitly created general link. Replacement email invitations keep their original type
+and recipient; no token reuse/downgrade is permitted. Sending/replacing invitations is
+host-only and rate-limited; verification resend has separate public privacy limits.
 
 In-app notifications are database rows, not email or push messages. Create them in
 the same transaction as the business event: invitation accepted (host), draw ready
@@ -364,7 +455,8 @@ the same sharing-revocation protocol as event routes; see the ERD lock order.
   certificates and serve web/API from that single origin. Android calls the same API URL.
 - Candidate email provider: Brevo free transactional sending with provider activation
   and a verified sender. Budget global sends, not just sends per host; use the current
-  account quota, bounded retries, and manual-link fallback. Model downloading is a
+  account quota, bounded retries, and separately chosen general-link creation when
+  invitation email is unavailable (never conversion of a bound invite). Model downloading is a
   one-time open-source artifact fetch; inference remains CPU-only with no paid AI API.
 - Candidate research checked on 2026-12-12: Oracle documents 2 OCPUs/12 GB ARM and
   200 GB combined boot/block storage, but capacity and idle reclamation are constraints.
@@ -393,8 +485,9 @@ The candidate is not a guaranteed zero-cost production service. Required evidenc
 4. Kill/restart each worker and recover leases without duplicate business effects.
 5. Verify HTTPS renewal and real browser login/refresh/logout/CSRF behavior through
    the public proxy, including Chromium, Firefox, and WebKit cookie handling.
-6. Verify Android access, invitation link routing, sender activation, and an external
-   delivered email. Handle quota exhaustion without failing the link-invitation flow.
+6. Verify Android access, invitation resume, sender activation, and external invitation
+   and verification delivery. Handle quota exhaustion without downgrading email-bound
+   access; general-link creation remains a separate explicit host choice.
 
 If allocation or sender activation blocks progress, continue local feature work and
 report the unmet public-delivery requirement. Do not label a tunnel/demo or an untested
@@ -405,7 +498,9 @@ provider plan as a validated deployed MVP.
 Developer commands: root `npm run lint`, `npm run typecheck`, `npm run format:check`;
 API `python -m ruff check .`, `python -m ruff format --check .`, `python -m pip check`.
 
-Future feature tests: Pytest authorization, token rotation, save deduplication, extraction
+Implemented auth tests cover authorization, token rotation/replay, concurrent refresh,
+cookie/CSRF handling, and profile validation against PostgreSQL. Remaining feature
+tests include save deduplication, extraction
 fallback/SSRF controls, and catalog-only ranking; Playwright register/login/save/organize
 flows; Android device smoke tests. Add GitHub Actions for the relevant checks as tests
 are introduced. CI, production deployment, backups, recommendation quality, and an
@@ -437,13 +532,18 @@ Deployment checks require live evidence and are tracked separately from local te
 
 ## Revised 14-day delivery target
 
-Implementation starts only after the documentation commit and the user's go-ahead.
-Milestone order is authentication/models/migrations → private saving/collections →
+The user authorized the authentication milestone after the documentation work.
+Further milestone scope follows the agreed order; deployment is not yet validated.
+This revision delivers documentation only, not permission to change application code.
+Milestone order is authentication/models/migrations plus verification tokens/shared
+mail-outbox support → private saving/collections →
 permission-cleared catalog/recommendations → Secret Santa core → complete web/mobile
 integration → invitation email, in-app notifications, deployment acceptance and end-to-end
 testing. Begin thin client integration and deployment checks earlier as each API lands.
 Within Secret Santa, implement events → memberships → link invitations → explicit
-sharing → atomic private draw → email invitations → notifications. Run and report the
+sharing → atomic private draw → email-bound invitations → notifications. Verification
+email delivery must be available before email-bound invitation acceptance is enabled.
+Run and report the
 relevant checks after each milestone before expanding scope.
 
 | Day  | Deliverable                                                                                |
@@ -466,3 +566,45 @@ claiming the email feature works. Admin analytics can be deferred to protect the
 criteria. Seed permissions/coverage, cloud allocation, sender activation, and production
 authentication are explicit early blockers until validated. The existing minimatch dependency
 advisories remain unresolved; Expo Doctor passing does not clear those advisories.
+
+## Verification revision: implementation and acceptance
+
+Implemented in the auth extension: forward verified-state migration, token/outbox
+models, verification-only SMTP worker, generic registration, confirmation/resend handlers,
+and PostgreSQL concurrency/regression tests. Provider setup and real external delivery
+remain unvalidated. Required future work is the invitation discriminator/binding
+constraints, user-first acceptance transaction, event mail templates, and web/mobile
+pending-invitation and confirmation screens. Registration currently rejects supplied
+invitation context without creating an account until invitation validation is implemented.
+Current JWT/refresh/CSRF mechanisms, recommendation engine, draw algorithm, and
+personal wishlist tables remain intact. The shared outbox must support verification
+earlier than the later event-invitation milestone; revise dependency scheduling accordingly.
+
+Tests to implement with real PostgreSQL connections/barriers where races matter:
+
+- Matching verified existing account joins; mismatched account is rejected without writes.
+- Matching unverified account is blocked, verifies, refetches state, and explicitly accepts.
+- New invitee registers with the locked invited address, verifies, logs in, and joins;
+  forged prefill/registration fields and a separately created wrong account cannot join.
+- General links still work for eligible authenticated users; missing email sender never
+  downgrades email-bound invitations. Type/recipient updates are rejected by database guards.
+- Preview/register/login/verify never consume an invitation or expose account existence,
+  full recipient email in public preview, roster, assignments, or private wishlists.
+- Expired/revoked/used invitations, full/closed events, and removed memberships fail
+  without writes. Two accept attempts yield at most one new membership/consumption;
+  the loser sees already-used or the appropriate changed-state error, never another join.
+- One verification token confirms once; concurrent confirmation/reuse, expiry, revocation,
+  resend-versus-confirm, and email-snapshot changes cannot verify an unintended account.
+- Registration/resend public response shape/status is uniform for existing/unknown/
+  verified addresses; limits, quota deferrals, encrypted-payload cleanup, and stale jobs work.
+- Next.js/Expo retain context across login/signup/verification/account switching and show
+  expired/used/revoked states. Cross-tab verification refreshes server state; no automatic
+  join or unexpected sign-in occurs. Auth cookies/CSRF/refresh tests remain passing.
+
+Defaults requiring product acknowledgment before implementation: general-link joining
+remains available to unverified users; email-bound sending requires a verified host;
+verification lifetime is 60 minutes; consumed invitation retries now fail rather than
+returning same-user idempotent success. Email fragments may carry the full address for
+signup prefill, never public-preview responses; if this PII-in-link tradeoff is unwanted,
+use recipient-entered prefill instead while keeping all backend binding checks. Sender
+activation/free quota and production resume/deep-link testing remain operational blockers.
